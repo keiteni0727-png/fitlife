@@ -374,7 +374,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/12.15.0/fireba
 import * as AU from "https://www.gstatic.com/firebasejs/12.15.0/firebase-auth.js";
 const { getAuth, onAuthStateChanged, signOut, isSignInWithEmailLink, signInWithEmailAndPassword, sendPasswordResetEmail } = AU;
 import * as FS from "https://www.gstatic.com/firebasejs/12.15.0/firebase-firestore.js";
-const { getFirestore, doc, getDoc, getDocFromServer, collection, query, orderBy, limit, serverTimestamp, Timestamp } = FS;
+const { getFirestore, doc, getDoc, getDocs, getDocFromServer, collection, query, orderBy, limit, serverTimestamp, Timestamp } = FS;
 /* 読み込み・書き込みは共通の見張り役（shared/u-sync.js）を通す：止まったら自動でつなぎ直し、保存に失敗したら自動で保存し直す */
 let onSnapshot, setDoc, addDoc, deleteDoc, writeBatch, runTransaction;
 import { FOODS } from "./foods.js";
@@ -461,7 +461,7 @@ const COL_LABEL = { meals:'食事', gym:'ジム', weights:'体重', water:'水�
 const S = {
   user:null, role:null, cfg:{}, share:{}, profile:{}, cheers:[], invite:null,
   data:{ meals:[], gym:[], weights:[], water:[], sleep:[] }, denied:{},
-  privMeta:undefined, key:null, priv:{ logs:[], photos:[] },
+  privMeta:undefined, key:null, priv:{ logs:[], photos:[], locked:0, ready:false },
   game:{}, gameReady:false, gchars:[], gser:'',
   tab:'home',
 };
@@ -505,7 +505,7 @@ if(!configured){
 
 async function onUser(user){
   unsub(subs); unsub(colSubs); unsub(privSubs);
-  Object.assign(S, { user, role:null, cheers:[], invite:null, cfg:{}, share:{}, profile:{}, denied:{}, privMeta:undefined, key:null, priv:{logs:[],photos:[]}, game:{}, gameReady:false, gchars:[], tab:'home' });
+  Object.assign(S, { user, role:null, cheers:[], invite:null, cfg:{}, share:{}, profile:{}, denied:{}, privMeta:undefined, key:null, priv:{logs:[],photos:[],locked:0,ready:false}, game:{}, gameReady:false, gchars:[], tab:'home' });
   S.data = { meals:[], gym:[], weights:[], water:[], sleep:[] };
   if(!user){ renderLogin(); return; }
   $app.innerHTML = `<div class="center">${IC.heart.replace('<svg','<svg class="big-heart"')}<p class="muted">読み込み中…</p></div>`;
@@ -531,7 +531,7 @@ async function onUser(user){
   const myMail = (user.email||'').toLowerCase();
   S.role = ((S.cfg.memberUid && S.cfg.memberUid === user.uid) || (S.cfg.memberEmail && user.emailVerified && S.cfg.memberEmail === myMail)) ? 'member' : 'owner';
   startListeners();
-  if(S.role === 'member') loadPrivMeta();
+  if(S.role === 'member'){ startPrivListeners(); loadPrivMeta(); }
   render();
 }
 /* 起動時に通信できなかったとき */
@@ -831,8 +831,9 @@ function idbOpen(){ return new Promise((res,rej) => { const r = indexedDB.open('
 async function idbSet(k,v){ const d = await idbOpen(); return new Promise((res,rej) => { const t = d.transaction('keys','readwrite'); const st = t.objectStore('keys'); v === undefined ? st.delete(k) : st.put(v,k); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
 async function idbGet(k){ const d = await idbOpen(); return new Promise((res,rej) => { const r = d.transaction('keys').objectStore('keys').get(k); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
 
-/* 合言葉の設定（privateMeta/key）を見張る。
-   読み込めないあいだは「読み込み中」のまま。読み込めなかったのに「はじめる」画面を出して設定し直すと、今までの記録が読めなくなるため */
+/* 生理・体調・体型写真は、合言葉なしでそのまま保存する（読み書きできるのは本人だけ：firestore.rules）。
+   以前は合言葉で暗号化していたので、その記録（iv/ct をもつもの）は、合言葉の鍵があるときに読んで、ふつうの記録に移しかえる。
+   鍵は、この端末に覚えてある鍵か、「前の記録を移す」で入れた合言葉から作る */
 function loadPrivMeta(){
   let tried = null;
   colSubs.push(onSnapshot(doc(db,'privateMeta','key'), async s => {
@@ -846,41 +847,46 @@ function loadPrivMeta(){
       }
     }
     render();
-  }));
+  }, ()=>{}));
 }
+const isEnc = d => typeof d.ct === 'string' && typeof d.iv === 'string';
 function startPrivListeners(){
   unsub(privSubs);
+  const locked = {};
   for(const [col, field] of [['privateLogs','logs'],['privatePhotos','photos']]){
     privSubs.push(onSnapshot(query(collection(db,col), orderBy('ts','desc'), limit(300)), async s => {
-      const out = [];
-      for(const d of s.docs){ try{ out.push({ id:d.id, ...(await decObj(d.data())) }); }catch(e){} }
+      const out = []; let lk = 0;
+      for(const d of s.docs){
+        const data = d.data();
+        if(!isEnc(data)){ const { ts, ...rest } = data; out.push({ id:d.id, ...rest }); continue; }
+        if(!S.key){ lk++; continue; }
+        try{
+          const obj = await decObj(data);
+          out.push({ id:d.id, ...obj });
+          // 合言葉なしの記録に移しかえる（iv/ct は消える）
+          setDoc(doc(db, col, d.id), { ...obj, ts: data.ts || serverTimestamp() }).catch(e => console.warn(e));
+        }catch(e){ lk++; }
+      }
       out.sort((a,b) => a.date < b.date ? 1 : -1);
-      S.priv[field] = out; render();
-    }, ()=>{}));
+      locked[field] = lk;
+      S.priv[field] = out; S.priv.locked = (locked.logs || 0) + (locked.photos || 0); S.priv.ready = true; render();
+    }, ()=>{ S.priv.ready = true; render(); }));
   }
 }
-async function setupPass(pass){
-  // 念のためサーバーで確認：すでに合言葉があるなら作り直さない（上書きすると今までの記録が読めなくなる）
-  const cur = await getDocFromServer(doc(db,'privateMeta','key'));
-  if(cur.exists()){ S.privMeta = cur.data(); render(); throw new Error('合言葉はすでに設定されています。いつもの合言葉を入れてね'); }
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const key = await deriveKey(pass, salt, ITER);
-  const meta = { salt:b64(salt), iter:ITER, verifier: await encObj('fitlife-ok', key) };
-  await setDoc(doc(db,'privateMeta','key'), meta);
-  S.privMeta = meta; S.key = key;
-}
-async function unlock(pass, remember){
+async function unlock(pass){
+  if(!S.privMeta) return false;
   const key = await deriveKey(pass, unb64(S.privMeta.salt), S.privMeta.iter);
   try{ if(await decObj(S.privMeta.verifier, key) !== 'fitlife-ok') throw 0; }catch(e){ return false; }
   S.key = key;
-  if(remember) await idbSet('key_' + S.user.uid, key).catch(()=>{});
   startPrivListeners();
   return true;
 }
-async function lockNow(){
-  S.key = null; S.priv = { logs:[], photos:[] }; unsub(privSubs);
-  await idbSet('key_' + S.user.uid, undefined).catch(()=>{});
-  render();
+// 読めないまま残っている、前の（合言葉つきの）記録を削除する
+async function dropLocked(){
+  for(const col of ['privateLogs','privatePhotos']){
+    const s = await getDocs(query(collection(db,col), limit(500)));
+    for(const d of s.docs) if(isEnc(d.data())) await deleteDoc(d.ref);
+  }
 }
 
 /* ===== 画像の圧縮 ===== */
@@ -977,7 +983,7 @@ function render(){
                    : [['home','応援',IC.heart.replace('fill="#f48fb1"','fill="none" stroke-width="1.8" stroke-linejoin="round"')],['orec','きろく',IC.meal],['ogacha','ガチャ',IC.gacha],['chars','キャラ',IC.star]];
   const views = isM ? { home:viewHome, meals:viewMeals, gym:viewGym, body:viewBody, gacha:viewGacha, secret:viewSecret, settings:viewSettings }
                     : { home:viewOwnerHome, orec:viewOwnerRec, ogacha:viewOwnerGacha, chars:viewOwnerChars, settings:viewSettings };
-  const fabTarget = isM ? ({ meals:'meal', gym:'gym', secret: S.key ? 'log' : null })[S.tab] : null;
+  const fabTarget = isM ? ({ meals:'meal', gym:'gym', secret:'log' })[S.tab] : null;
   const y = window.scrollY;
   $app.innerHTML = `
     <header class="top">
@@ -1418,24 +1424,15 @@ function weightChart(list, goal){
 
 function viewSecret(){
   if(S.role !== 'member') return viewHome();
-  if(S.privMeta === undefined) return `<div class="card"><p class="empty">読み込み中…</p></div>`;
-  if(S.privMeta === null) return `<div class="card lockbox">${IC.lock}
-    <h2 style="justify-content:center">ひみつの記録をはじめる</h2>
-    <p class="muted" style="text-align:left">生理・体調メモ・体型写真は、<b>あなただけが知っている合言葉</b>で暗号化して保存します。オーナーを含め、ほかの誰にも中身は見えません。</p>
-    <div class="note warn" style="text-align:left">合言葉を忘れると、記録は誰にも（あなた自身も）復元できません。忘れないものにしてね。</div>
-    <form data-form="setup" style="text-align:left">
-      <label class="f">合言葉（8文字以上）</label><input class="in" type="password" name="p1" minlength="8" required autocomplete="new-password">
-      <label class="f">もう一度</label><input class="in" type="password" name="p2" minlength="8" required autocomplete="new-password">
-      <button class="btn block" style="margin-top:14px">合言葉を設定する</button>
-    </form></div>`;
-  if(!S.key) return `<div class="card lockbox">${IC.lock}
-    <h2 style="justify-content:center">ひみつの記録</h2>
-    <form data-form="unlock" style="text-align:left">
-      <label class="f">合言葉</label><input class="in" type="password" name="p" required autocomplete="current-password">
-      <label class="row" style="margin-top:10px;font-size:13px"><input type="checkbox" name="remember" checked> この端末では次回から入力を省略する</label>
-      <button class="btn block" style="margin-top:14px">ひらく</button>
-    </form></div>`;
-
+  if(!S.priv.ready) return `<div class="card"><p class="empty">読み込み中…</p></div>`;
+  // 以前の合言葉つきの記録が残っているとき：合言葉を入れれば移せる（入れなくても使える）
+  const oldBox = S.priv.locked ? `<div class="card"><h2>前の記録（合言葉つき）が${S.priv.locked}件あります</h2>
+      <p class="muted">合言葉をやめたので、これからの記録は合言葉なしで見られます。前の記録は、前の合言葉を入れると移せます。</p>
+      <form data-form="unlock">
+        <label class="f">前の合言葉</label><input class="in" type="password" name="p" required autocomplete="current-password">
+        <button class="btn block" style="margin-top:10px">前の記録を移す</button>
+      </form>
+      <button class="btn ghost sm" data-a="droplocked" style="margin-top:10px">合言葉を忘れたので、前の記録を削除する</button></div>` : '';
   const logs = S.priv.logs, photos = S.priv.photos;
   const starts = logs.filter(l => l.type === '生理開始').map(l => l.date).sort();
   let predict = '';
@@ -1450,14 +1447,13 @@ function viewSecret(){
     }
     predict = `<div class="stat"><div class="label">前回の生理開始</div><div class="val" style="font-size:20px">${fmtDate(last)} <small>（${dayDiff(last, today())}日前）</small></div>${predict}</div>`;
   }
-  return `<div class="card"><h2>${IC.lock.replace('<svg','<svg style="width:16px;stroke:#e46f98"')} 生理・体調<span class="sub"><button class="btn ghost sm" data-a="lock">ロック</button></span></h2>
+  return `${oldBox}<div class="card"><h2>${IC.lock.replace('<svg','<svg style="width:16px;stroke:#e46f98"')} 生理・体調</h2>
       ${predict || '<p class="muted">「生理開始」を記録すると、次回の目安が出ます。</p>'}
       ${logs.length ? `<ul class="list" style="margin-top:8px">${logs.slice(0,40).map(l => `<li class="editable" data-a="logopen" data-id="${l.id}"><div class="main"><div class="t">${esc(l.type)} <span class="s">${fmtDate(l.date)}</span></div>
         ${(l.conds||[]).map(c => `<span class="chip">${esc(c)}</span>`).join('')}${l.memo ? `<div class="s">${esc(l.memo)}</div>` : ''}</div></li>`).join('')}</ul>` : '<p class="empty">右下の＋から記録してね</p>'}
     </div>
     <div class="card"><h2>体型写真<span class="sub"><button class="btn sub sm" data-a="open" data-v="photo">＋追加</button></span></h2>
       ${photos.length ? `<div class="photos">${photos.map(ph => `<figure><img src="${ph.img}" alt="" data-a="zoom" data-del="privatePhotos" data-id="${ph.id}"><figcaption>${fmtDate(ph.date)}${ph.memo ? ' ' + esc(ph.memo) : ''}</figcaption></figure>`).join('')}</div>` : '<p class="empty">まだ写真がありません</p>'}
-      <p class="muted" style="margin-top:8px">写真も暗号化して保存しています。</p>
     </div>`;
 }
 
@@ -1508,7 +1504,7 @@ function viewSettings(){
         <div><label class="f">お水の目標(ml)</label><input class="in" type="number" inputmode="numeric" name="waterGoal" value="${esc(p.waterGoal ?? 1500)}"></div></div>
       <button class="btn block" style="margin-top:14px">保存</button></form>
       <p class="muted" style="margin-top:8px">急に減らすより、ゆっくり続けるのがいちばん。健康第一でいこうね。</p></div>
-    <div class="card"><h2>プライバシー</h2><p class="muted">食事・ジム・お水・睡眠の記録は、${FROM}も見られます（見るだけで、書きかえはできません）。体重・目標と、ひみつの記録はあなただけが見られます。生理・体調・体型写真は、さらに合言葉で暗号化しています。</p></div>`;
+    <div class="card"><h2>プライバシー</h2><p class="muted">食事・ジム・お水・睡眠の記録は、${FROM}も見られます（見るだけで、書きかえはできません）。体重・目標と、ひみつの記録（生理・体調・体型写真）はあなただけが見られます。</p></div>`;
   }
   html += `<div class="card"><h2>アカウント</h2><p class="muted">${esc(S.user.email)}</p>
     <details style="margin:0 0 12px"><summary style="cursor:pointer">🔑 パスワードを設定${(S.user.providerData||[]).some(p => p.providerId === 'password') ? '' : '（未設定）'}</summary>
@@ -1814,7 +1810,7 @@ async function saveRec(col, data){
   if(EDIT && EDIT.col === col) await setDoc(doc(db, col, EDIT.id), data, { merge:true });
   else await addRec(col, data);
 }
-async function addPriv(col, data){ await addDoc(collection(db,col), { ...(await encObj(data)), ts: serverTimestamp() }); }
+async function addPriv(col, data){ await addDoc(collection(db,col), { ...data, ts: serverTimestamp() }); }
 
 async function handleForm(kind, f){
   const v = Object.fromEntries(new FormData(f));
@@ -1853,10 +1849,6 @@ async function handleForm(kind, f){
     }
     case 'profile':
       await setDoc(doc(db,'profile','main'), { name:v.name.trim(), height:num(v.height), startWeight:num(v.startWeight), goalWeight:num(v.goalWeight), kcalGoal:num(v.kcalGoal), waterGoal:num(v.waterGoal) });
-      break;
-    case 'setup':
-      if(v.p1 !== v.p2) throw new Error('合言葉が一致しません');
-      await setupPass(v.p1); await idbSet('key_' + S.user.uid, S.key).catch(()=>{}); startPrivListeners();
       break;
     case 'petname': {
       const name = String(v.name || '').trim().slice(0, PET_MAX);
@@ -1925,7 +1917,7 @@ async function handleForm(kind, f){
       await finishEmailLink(email, link); return;
     }
     case 'unlock':
-      if(!(await unlock(v.p, !!v.remember))) throw new Error('合言葉がちがいます');
+      if(!(await unlock(v.p))) throw new Error('合言葉がちがいます');
       break;
   }
 }
@@ -1939,7 +1931,7 @@ document.addEventListener('submit', async e => {
     const wasEdit = !!EDIT && !!f.closest('.sheet');
     await handleForm(f.dataset.form, f);
     if(f.closest('.sheet')) closeSheet();
-    if(wasEdit) toast('直しました ♡'); else toast({ editchar:'保存しました', gchar:'キャラを登録しました 🎁', cheer:'送りました ♡', regmail:'登録しました', sendlink:'メールを送りました', finishlink:'ログインしました', pastelink:'ログインしました', pwlogin:'ログインしました', setpw:'パスワードを設定しました 🔑', setup:'合言葉を設定しました', petname:'名前を変えました ♡', unlock:'ひらきました', profile:'保存しました' }[f.dataset.form] || '記録しました ♡');
+    if(wasEdit) toast('直しました ♡'); else toast({ editchar:'保存しました', gchar:'キャラを登録しました 🎁', cheer:'送りました ♡', regmail:'登録しました', sendlink:'メールを送りました', finishlink:'ログインしました', pastelink:'ログインしました', pwlogin:'ログインしました', setpw:'パスワードを設定しました 🔑', petname:'名前を変えました ♡', unlock:'前の記録を移しました', profile:'保存しました' }[f.dataset.form] || '記録しました ♡');
     render();
   }catch(err){
     console.error(err);
@@ -2016,7 +2008,9 @@ document.addEventListener('click', async e => {
           <div style="margin-top:22px">${delRecBtn('cheers', c.id, 'このメッセージを削除')}</div></div></div>`;
         break;
       }
-      case 'lock': await lockNow(); toast('ロックしました'); break;
+      case 'droplocked':
+        if(!await askConfirm('前の記録を削除しますか？', `合言葉つきの前の記録（${S.priv.locked}件）を削除します。元に戻せません。`)) break;
+        await dropLocked(); toast('削除しました'); break;
       case 'cropclose': if(CROP) URL.revokeObjectURL(CROP.url); CROP = null; closeSheet(); break;
       case 'pasteimg': {
         let blob = null;
